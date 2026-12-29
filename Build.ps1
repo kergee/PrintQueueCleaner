@@ -11,7 +11,7 @@ $options = @('/nologo','/codepage:65001','/optimize+','/platform:x64','/warnaser
 & "$fx\csc.exe" /target:winexe "/out:$OutDir\PrintQueueCleaner.exe" @options
 if ($LASTEXITCODE -ne 0) { throw '程序编译失败' }
 if ($Test) {
-    & "$fx\csc.exe" /target:exe /main:Checks "/out:$OutDir\Checks.exe" @options "$PSScriptRoot\Checks.cs"
+    & "$fx\csc.exe" /target:exe /main:Checks "/out:$OutDir\Checks.exe" @options "$PSScriptRoot\Checks.cs" "$PSScriptRoot\ForceChecks.cs"
     if ($LASTEXITCODE -ne 0) { throw '测试编译失败' }
     & "$OutDir\Checks.exe" $OutDir
     if ($LASTEXITCODE -ne 0) { throw '测试未通过' }

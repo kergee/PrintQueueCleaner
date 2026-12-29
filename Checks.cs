@@ -91,13 +91,13 @@ internal sealed class Checks : IQueue
         catch (Win32Exception) { failed = true; }
         Verify(failed, "failed recheck never counted as success");
     }
-    static List<Button> Buttons(DependencyObject parent)
+    static List<T> Controls<T>(DependencyObject parent) where T : DependencyObject
     {
-        var result = new List<Button>();
+        var result = new List<T>();
         for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++) {
             var child = VisualTreeHelper.GetChild(parent, i);
-            if (child is Button) result.Add((Button)child);
-            else result.AddRange(Buttons(child));
+            if (child is T) result.Add((T)child);
+            else result.AddRange(Controls<T>(child));
         }
         return result;
     }
@@ -166,7 +166,7 @@ internal sealed class Checks : IQueue
         TextBlock.SetForeground(root, window.Foreground);
         app.ShowPreview(rows);
         Capture(root, dir, "preview");
-        var single = Buttons(root).Where(x => Object.Equals(x.Tag, "One") && x.Visibility == Visibility.Visible).ToList();
+        var single = Controls<Button>(root).Where(x => Object.Equals(x.Tag, "One") && x.Visibility == Visibility.Visible).ToList();
         Verify(single.Count == 2 && clear.Content.ToString() == "全部清理（2 条）", "two individual buttons and clear all");
         System.Threading.SynchronizationContext.SetSynchronizationContext(
             new System.Windows.Threading.DispatcherSynchronizationContext(root.Dispatcher));
@@ -202,6 +202,7 @@ internal sealed class Checks : IQueue
         devices.Clear();
         Click(refresh, refresh);
         Verify(heading.Text == "未发现打印机" && clear.Visibility == Visibility.Collapsed, "no printers installed");
+        ForceLayout(window, root, dir, devices);
         System.Threading.SynchronizationContext.SetSynchronizationContext(null);
         var sourceSlow = new Printers(() => new [] {"slow", "ok"}, name => {
             if (name == "slow") System.Threading.Thread.Sleep(500);
@@ -210,11 +211,97 @@ internal sealed class Checks : IQueue
         var slowRows = sourceSlow.Scan().GetAwaiter().GetResult();
         Verify(slowRows[0].HasJobs && slowRows[1].Problem && slowRows[1].Status == "读取超时", "offline timeout isolated");
     }
+    static void Toggle(CheckBox pick)
+    {
+        typeof(CheckBox).GetMethod("OnClick", System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic).Invoke(pick, null);
+    }
+    static void ForceLayout(Window window, Border root, string dir, Dictionary<string, Checks> devices)
+    {
+        var force = (Button)window.FindName("Force");
+        var normal = (Button)window.FindName("Normal");
+        var clear = (Button)window.FindName("Clear");
+        var refresh = (Button)window.FindName("Refresh");
+        var back = (Button)window.FindName("Back");
+        var confirm = (Button)window.FindName("ConfirmForce");
+        var heading = (TextBlock)window.FindName("Heading");
+        var hp = SampleQueue("HP · 办公室");
+        var canon = SampleQueue("佳能 · 会议室");
+        var h = hp.jobs[0];
+        var c = canon.jobs[0];
+        h.Status = 0x2005;
+        c.Status = 0x2016;
+        c.Document = "培训签到表.pdf";
+        c.Pages = 1;
+        canon.after = cmd => { if (cmd == 9) c.Status = 0x16; else canon.jobs.Remove(c); };
+        var active = Example(0x10);
+        active.Id = 12;
+        active.Printer = h.Printer;
+        hp.jobs.Add(active);
+        devices.Add(h.Printer, hp);
+        devices.Add(c.Printer, canon);
+        Click(normal, refresh);
+        Verify(heading.Text.Contains("2 条异常") && clear.Visibility != Visibility.Visible, "ordinary view flags both faults without offering bulk clean");
+        Click(force, refresh);
+        Capture(root, dir, "force-empty-selection");
+        var picks = Controls<CheckBox>(root);
+        Verify(picks.Count == 2 && picks.All(x => x.IsChecked == false) && !clear.IsEnabled &&
+            confirm.Visibility != Visibility.Visible, "force defaults to no selection and excludes healthy printer work");
+        Toggle(picks[0]);
+        Verify(clear.IsEnabled && clear.Content.ToString().Contains("1 条"), "select one fault");
+        Click(refresh, refresh);
+        Capture(root, dir, "force-reset");
+        picks = Controls<CheckBox>(root);
+        Verify(picks.All(x => x.IsChecked == false) && !clear.IsEnabled, "refresh resets selections");
+        Toggle(picks[0]);
+        clear.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, clear));
+        Capture(root, dir, "force-one");
+        Verify(confirm.Visibility == Visibility.Visible && heading.Text.Contains("1 条") &&
+            !refresh.IsEnabled && !normal.IsEnabled && hp.calls.Count == 0 && canon.calls.Count == 0,
+            "review does not cancel any job");
+        Click(back, refresh);
+        Capture(root, dir, "force-back");
+        picks = Controls<CheckBox>(root);
+        Verify(picks[0].IsChecked == true && picks[1].IsChecked == false && hp.calls.Count == 0 &&
+            canon.calls.Count == 0, "back preserves checked items without sending a command");
+        Toggle(picks[1]);
+        Capture(root, dir, "force");
+        clear.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, clear));
+        Capture(root, dir, "force-confirm");
+        Verify(heading.Text.Contains("2 条") && hp.calls.Count + canon.calls.Count == 0,
+            "both historical printer states require explicit confirmation");
+        var later = Example(0x2005);
+        later.Printer = h.Printer;
+        later.Id = 9;
+        hp.jobs.Add(later);
+        Click(confirm, refresh);
+        Capture(root, dir, "force-result");
+        Verify(hp.calls.SequenceEqual(new [] {9}) && canon.calls.SequenceEqual(new [] {9,5}) &&
+            hp.jobs.SequenceEqual(new [] {active, later}) && !canon.jobs.Any() && heading.Text.Contains("已离开队列"),
+            "UI confirmed HP and Canon only, preserved healthy and later tasks");
+        Click(force, refresh);
+        Capture(root, dir, "force-later");
+        Verify(!clear.IsEnabled && Controls<CheckBox>(root).Single().IsChecked == false,
+            "new fault visible and unchecked after rescan");
+        var extra = Example(0x20);
+        extra.Id = 7;
+        extra.Printer = h.Printer;
+        hp.jobs.Add(extra);
+        Click(refresh, refresh);
+        Capture(root, dir, "force-multiple");
+        var selected = Controls<CheckBox>(root).Single(x => ((JobLine)x.DataContext).Record.Id == 7);
+        Toggle(selected);
+        clear.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, clear));
+        Click(confirm, refresh);
+        Verify(hp.calls.SequenceEqual(new [] {9, 5}) && hp.jobs.SequenceEqual(new [] {active, later}) &&
+            heading.Text.Contains("已离开队列"), "UI keeps the unchecked fault on the same printer");
+    }
     [STAThread]
     static int Main(string[] args)
     {
         try {
             new Checks().Test();
+            ForceChecks.Run();
             Layout(args[0]);
             return 0;
         }

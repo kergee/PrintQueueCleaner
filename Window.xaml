@@ -34,6 +34,11 @@
     <BooleanToVisibilityConverter x:Key="VisibleIf"/>
   </Window.Resources>
   <StackPanel Margin="24,20,24,20">
+    <DockPanel Name="Modes" Margin="0,0,0,18" LastChildFill="False">
+      <Button Name="Normal" DockPanel.Dock="Left" Margin="0" Content="普通清理" MinWidth="118" />
+      <Button Name="Force" DockPanel.Dock="Left" Content="强制取消" MinWidth="118" />
+      <TextBlock DockPanel.Dock="Right" Name="Version" Text="v1.1.0" Foreground="#607287" FontSize="12" VerticalAlignment="Center"/>
+    </DockPanel>
     <DockPanel>
       <Border DockPanel.Dock="Left" Width="44" Height="44" Margin="0,0,14,0" CornerRadius="10" Background="#DFEEFC">
         <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE749;" FontSize="23"
@@ -75,13 +80,22 @@
                   </DockPanel>
                   <TextBlock Text="{Binding Detail}" Margin="26,5,0,2" FontSize="13" TextWrapping="Wrap"
                              Foreground="#905024" Visibility="{Binding Problem, Converter={StaticResource VisibleIf}}"/>
-                  <ItemsControl ItemsSource="{Binding Jobs}">
+                  <ItemsControl ItemsSource="{Binding Lines}">
                     <ItemsControl.ItemTemplate>
                       <DataTemplate>
-                        <StackPanel Margin="26,8,0,2">
-                          <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Title}" MaxHeight="22"/>
-                          <TextBlock Text="{Binding Detail}" Foreground="#536379" FontSize="13" Margin="0,3,0,0"/>
-                        </StackPanel>
+                        <Grid Margin="0,10,0,4">
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="26"/><ColumnDefinition Width="*"/>
+                          </Grid.ColumnDefinitions>
+                          <CheckBox VerticalAlignment="Top" Margin="1,3,0,0" Tag="Pick"
+                                    AutomationProperties.Name="{Binding Title}"
+                                    IsChecked="{Binding Selected,Mode=TwoWay,UpdateSourceTrigger=PropertyChanged}"
+                                    Visibility="{Binding Selectable,Converter={StaticResource VisibleIf}}"/>
+                          <StackPanel Grid.Column="1">
+                            <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Title}" MaxHeight="22"/>
+                            <TextBlock Text="{Binding Detail}" Foreground="#536379" FontSize="13" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                          </StackPanel>
+                        </Grid>
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>
                   </ItemsControl>
@@ -95,6 +109,9 @@
     <TextBlock Name="Note" Margin="0,14,0,0" TextWrapping="Wrap" Foreground="#47586C" LineHeight="22"/>
     <DockPanel Margin="0,18,0,0" LastChildFill="False">
       <Button Name="Refresh" DockPanel.Dock="Left" Content="刷新" Margin="0" IsEnabled="False"/>
+      <Button Name="Back" DockPanel.Dock="Right" Content="返回修改" Visibility="Collapsed"/>
+      <Button Name="ConfirmForce" DockPanel.Dock="Left" Margin="0" Background="#AD391E" BorderBrush="#AD391E" Foreground="White"
+              Content="确认强制取消" Visibility="Collapsed"/>
       <Button Name="Clear" DockPanel.Dock="Right" Background="#0867B9" BorderBrush="#0867B9" Foreground="White" Visibility="Collapsed"/>
       <Button Name="Dismiss" DockPanel.Dock="Right" Content="关闭" IsCancel="True"/>
     </DockPanel>

@@ -8,30 +8,77 @@ using System.Security.Principal;
 internal sealed class Job
 {
     internal const int Deleting = 0x4, Printed = 0x80, Complete = 0x1000, Retained = 0x2000;
+    const int Paused = 0x1, Error = 0x2, Spooling = 0x8, Printing = 0x10,
+              Offline = 0x20, PaperOut = 0x40, Blocked = 0x200, Intervention = 0x400;
+    const int FaultOrDeleting = Paused | Error | Deleting | Offline | PaperOut | Blocked | Intervention;
     internal int Id, Status, Pages;
     internal string Printer, Owner, Machine, Document, DriverStatus;
     internal DateTime Submitted;
     static readonly string Account = WindowsIdentity.GetCurrent().Name;
 
+    bool IsMine()
+    {
+        return Id > 0 && Submitted != DateTime.MinValue && !String.IsNullOrWhiteSpace(Owner)
+            && (String.Equals(Owner, Environment.UserName, StringComparison.OrdinalIgnoreCase)
+                || String.Equals(Owner, Account, StringComparison.OrdinalIgnoreCase));
+    }
+
     internal bool IsSafe(bool needRetention)
     {
-        // 仅接受明确的结束状态。遇到活动标记、未知标记或驱动自定义状态就跳过。
-        return (String.Equals(Owner, Environment.UserName, StringComparison.OrdinalIgnoreCase)
-                || String.Equals(Owner, Account, StringComparison.OrdinalIgnoreCase))
-            && Id > 0 && Submitted != DateTime.MinValue && String.IsNullOrWhiteSpace(DriverStatus)
+        // 普通清理仍然只接受明确的结束状态。
+        return IsMine() && String.IsNullOrWhiteSpace(DriverStatus)
             && (!needRetention || (Status & Retained) != 0)
             && (Status & (Complete | Printed | Deleting)) != 0
             && (Status & ~(Complete | Printed | Deleting | Retained)) == 0;
     }
 
+    internal bool CanForce()
+    {
+        // 只有明确的异常或删除标志才允许用户选择。驱动文字本身不能触发取消。
+        // Printing 可以和 Error、Deleting 同时存在。已删除、重启、渲染或未知标记均跳过。
+        return IsMine() && !String.IsNullOrWhiteSpace(Printer)
+            && (Status & FaultOrDeleting) != 0
+            && (Status & ~(FaultOrDeleting | Printing | Spooling | Printed | Complete | Retained)) == 0;
+    }
+
+    internal bool DeletingRetained
+    {
+        get { return (Status & (Deleting | Retained)) == (Deleting | Retained); }
+    }
+
     internal bool Same(Job other)
     {
-        return String.Equals(Printer, other.Printer, StringComparison.OrdinalIgnoreCase)
-            && Id == other.Id && Submitted == other.Submitted && Machine == other.Machine
+        return SameSubmission(other) && Machine == other.Machine
             && Owner == other.Owner && Document == other.Document;
+    }
+    internal bool SameSubmission(Job other)
+    {
+        return String.Equals(Printer, other.Printer, StringComparison.OrdinalIgnoreCase)
+            && Id == other.Id && Submitted == other.Submitted;
     }
 
     public string Title { get { return String.IsNullOrWhiteSpace(Document) ? "未命名文档" : Document; } }
+    public string ForceDetail
+    {
+        get {
+            var states = new List<string>();
+            if ((Status & Error) != 0) states.Add("错误");
+            if ((Status & Paused) != 0) states.Add("暂停");
+            if ((Status & Offline) != 0) states.Add("脱机");
+            if ((Status & PaperOut) != 0) states.Add("缺纸");
+            if ((Status & Blocked) != 0) states.Add("阻塞");
+            if ((Status & Intervention) != 0) states.Add("需人工处理");
+            if ((Status & Deleting) != 0) states.Add("正在删除");
+            if ((Status & Spooling) != 0) states.Add("缓冲中");
+            if ((Status & Printing) != 0) states.Add("打印中");
+            if ((Status & Printed) != 0) states.Add("已打印");
+            if ((Status & Complete) != 0) states.Add("已发送");
+            if ((Status & Retained) != 0) states.Add("保留");
+            return String.Format("#{0}    {1:MM-dd HH:mm}    {2}{3}    0x{4:X4}", Id, Submitted.ToLocalTime(),
+                Pages > 0 ? Pages + " 页    " : "", String.Join("、", states), Status);
+        }
+    }
+
     public string Detail
     {
         get {
@@ -180,7 +227,7 @@ internal sealed class PrinterQueue : IQueue, IDisposable
 
 internal sealed class QueueResult
 {
-    internal int Total, Remaining;
+    internal int Total, Remaining, Unverified;
     internal string Message;
 }
 
@@ -188,58 +235,101 @@ internal static class Cleanup
 {
     const int Release = 9, Delete = 5;
 
-    internal static List<Job> Preview(IQueue queue)
+    internal static List<Job> Preview(IQueue queue, bool force = false)
     {
-        return queue.Read().Where(j => j.IsSafe(true)).OrderByDescending(j => j.Submitted).ToList();
+        return queue.Read().Where(j => force ? j.CanForce() : j.IsSafe(true))
+            .OrderByDescending(j => j.Submitted).ToList();
     }
 
-    internal static QueueResult Run(IQueue queue, List<Job> targets, Action<int> wait)
+    static void Send(IQueue queue, Job live, int command, Dictionary<int, string> errors)
+    {
+        try {
+            queue.Control(live.Id, command);
+            errors.Remove(live.Id);
+        }
+        catch (Win32Exception ex) {
+            string action = command == Release ? "解除保留" : "取消";
+            errors[live.Id] = String.Format("#{0} {1}失败（{2}）  {3}", live.Id, action, ex.NativeErrorCode, ex.Message);
+        }
+    }
+
+    static void DeleteAfterRelease(IQueue queue, List<Job> released, Action<int> wait, bool force,
+                                   HashSet<Job> pending, Dictionary<int, string> errors)
+    {
+        if (released.Count == 0) return;
+        wait(500);
+        foreach (var original in released) {
+            // 解除保留可能已经让作业离队；若同号任务换了、恢复正常或不再符合条件，就停止。
+            Job live = queue.Read().FirstOrDefault(original.Same);
+            if (live == null || !(force ? live.CanForce() : live.IsSafe(false))) {
+                pending.Remove(original);
+                if (live != null) errors[live.Id] = "状态已变化，未继续取消。";
+                continue;
+            }
+            Send(queue, live, Delete, errors);
+        }
+    }
+
+    internal static QueueResult Run(IQueue queue, List<Job> targets, Action<int> wait, bool force = false)
     {
         var printer = queue as PrinterQueue;
         if (printer != null && targets.Any(j => !String.Equals(j.Printer, printer.Name, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("任务与选中的打印机不匹配，请刷新后重试。");
-        var pending = new List<Job>();
+        var pending = new HashSet<Job>();
+        var released = new List<Job>();
         var errors = new Dictionary<int, string>();
         foreach (var original in targets) {
-            if (!original.IsSafe(true)) continue;
+            if (!(force ? original.CanForce() : original.IsSafe(true))) continue;
             Job live = queue.Read().FirstOrDefault(original.Same);
-            if (live == null || !live.IsSafe(true)) continue;
+            if (live == null) continue;
+            if (!(force ? live.CanForce() : live.IsSafe(true))) {
+                errors[live.Id] = "状态已变化，已跳过。";
+                continue;
+            }
             pending.Add(original);
-            try { queue.Control(live.Id, Release); }
-            catch (Win32Exception ex) { errors[live.Id] = ex.Message; }
+            // 故障作业若尚未进入“正在删除且保留”，先逐项请求删除。
+            if (force && !live.DeletingRetained) {
+                Send(queue, live, Delete, errors);
+            } else {
+                Send(queue, live, Release, errors);
+                released.Add(original);
+            }
         }
-        if (pending.Count > 0) wait(500);
-        foreach (var original in pending) {
-            // 解除保留后作业可能已自行消失。同编号的新作业绝不能被删除。
-            Job live = queue.Read().FirstOrDefault(original.Same);
-            if (live == null || !live.IsSafe(false)) continue;
-            try { queue.Control(live.Id, Delete); errors.Remove(live.Id); }
-            catch (Win32Exception ex) { errors[live.Id] = ex.Message; }
-        }
+        DeleteAfterRelease(queue, released, wait, force, pending, errors);
         for (int i = 0; ; i++) {
             var now = queue.Read();
             var left = targets.Where(t => now.Any(t.Same)).ToList();
-            if (left.Count == 0)
+            // 同一提交的文档名、所有者等信息变了，不能把未找到完整匹配误报成已离队。
+            var changed = targets.Where(t => !left.Contains(t) && now.Any(t.SameSubmission)).ToList();
+            if (left.Count == 0 && changed.Count == 0)
                 return new QueueResult {
                     Total = targets.Count, Remaining = 0,
                     Message = String.Format("已核实，{0} 条记录均已离开队列。", targets.Count)
                 };
-            // 某些驱动在删除后才进入 Deleting + Retained。对此状态只补一次解除保留。
+            // 部分驱动在删除后才进入 Deleting + Retained。只补一轮，取消被拒绝时不反复发命令。
             if (i == 1) {
+                released.Clear();
                 foreach (var original in left.Where(x => pending.Contains(x))) {
+                    if (force && errors.ContainsKey(original.Id)) continue;
                     var live = queue.Read().FirstOrDefault(original.Same);
-                    if (live == null || !live.IsSafe(true) || (live.Status & Job.Deleting) == 0) continue;
-                    try { queue.Control(live.Id, Release); errors.Remove(live.Id); }
-                    catch (Win32Exception ex) { errors[live.Id] = ex.Message; }
+                    if (live == null || !live.DeletingRetained || !(force ? live.CanForce() : live.IsSafe(true))) continue;
+                    Send(queue, live, Release, errors);
+                    if (force && !errors.ContainsKey(live.Id)) released.Add(original);
                 }
+                if (force) DeleteAfterRelease(queue, released, wait, true, pending, errors);
                 continue;
             }
             if (i >= 10 || !left.Any(x => pending.Contains(x))) {
                 string ids = String.Join("、", left.Select(x => "#" + x.Id));
                 string error = left.Where(x => errors.ContainsKey(x.Id)).Select(x => errors[x.Id]).FirstOrDefault();
+                string hint = force ? "尚未取消，请检查打印机、驱动或权限后刷新。" : "状态有变化或尚未移除，请稍后刷新。";
+                var details = new List<string>();
+                if (left.Count != 0) details.Add("仍在队列中  " + ids + "\n" + (error ?? hint));
+                if (changed.Count != 0) details.Add("作业信息已变化，无法核实是否离队  " +
+                    String.Join("、", changed.Select(x => "#" + x.Id)));
                 return new QueueResult {
-                    Total = targets.Count, Remaining = left.Count,
-                    Message = "仍在队列中  " + ids + "\n" + (error ?? "状态有变化或尚未移除，请稍后刷新。")
+                    Total = targets.Count, Remaining = left.Count, Unverified = changed.Count,
+                    Message = String.Join("\n", details)
                 };
             }
             wait(400);
