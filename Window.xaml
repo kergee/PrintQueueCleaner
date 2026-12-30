@@ -37,7 +37,7 @@
     <DockPanel Name="Modes" Margin="0,0,0,18" LastChildFill="False">
       <Button Name="Normal" DockPanel.Dock="Left" Margin="0" Content="普通清理" MinWidth="118" />
       <Button Name="Force" DockPanel.Dock="Left" Content="强制取消" MinWidth="118" />
-      <TextBlock DockPanel.Dock="Right" Name="Version" Text="v1.1.0" Foreground="#607287" FontSize="12" VerticalAlignment="Center"/>
+      <TextBlock DockPanel.Dock="Right" Name="Version" Text="v1.1.1" Foreground="#607287" FontSize="12" VerticalAlignment="Center"/>
     </DockPanel>
     <DockPanel>
       <Border DockPanel.Dock="Left" Width="44" Height="44" Margin="0,0,14,0" CornerRadius="10" Background="#DFEEFC">
